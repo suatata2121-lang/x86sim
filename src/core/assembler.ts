@@ -169,8 +169,17 @@ function parseOperand(token: string): Operand {
   // MASM's OFFSET keyword explicitly asks for a label's address -- which is
   // already what a bare label operand means in this simulator (see the
   // 'label' operand kind below), so it's simply stripped and ignored.
+  // "OFFSET name + k" is a constant address too (the k-th byte past name).
   const offsetMatch = t.match(/^OFFSET\s+(.+)$/i)
-  if (offsetMatch) t = offsetMatch[1].trim()
+  if (offsetMatch) {
+    t = offsetMatch[1].trim()
+    if (IDENTIFIER_RE.test(t) && !isRegister(t)) return { kind: 'label', name: t, offset: true }
+    const sumMatch = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*([+-])\s*(\S+)$/)
+    const k = sumMatch ? parseImmediate(sumMatch[3]) : null
+    if (sumMatch && k !== null) {
+      return { kind: 'label', name: sumMatch[1], offset: true, disp: sumMatch[2] === '-' ? -k : k }
+    }
+  }
 
   let size: 'byte' | 'word' | undefined
   const sizeMatch = t.match(/^(BYTE|WORD)\s+PTR\s+(.*)$/i)
@@ -219,12 +228,14 @@ function splitWithOffsets(text: string, baseOffset: number): TextAt[] {
   return result
 }
 
-// Splits DB/DW items, ignoring commas inside quotes and preserving their positions.
+// Splits DB/DW items, ignoring commas inside quotes and inside DUP(...) parentheses, and
+// preserving their positions.
 function splitTopLevelWithOffsets(text: string, baseOffset: number): TextAt[] {
   const rawParts: TextAt[] = []
   let cur = ''
   let start = 0
   let quote: string | null = null
+  let depth = 0
   for (let idx = 0; idx < text.length; idx++) {
     const ch = text[idx]
     if (quote) {
@@ -237,7 +248,9 @@ function splitTopLevelWithOffsets(text: string, baseOffset: number): TextAt[] {
       cur += ch
       continue
     }
-    if (ch === ',') {
+    if (ch === '(') depth++
+    if (ch === ')' && depth > 0) depth--
+    if (ch === ',' && depth === 0) {
       rawParts.push({ text: cur, offset: start })
       cur = ''
       start = idx + 1
@@ -256,6 +269,38 @@ function splitTopLevelWithOffsets(text: string, baseOffset: number): TextAt[] {
   return result
 }
 
+// Upper bound on what one DUP may reserve, so a typo like "60000 dup(?)" fails clearly instead
+// of running past the end of memory.
+const MAX_DUP_BYTES = 0x8000
+
+// "n DUP(v, ...)": n copies of the inner items (which may themselves use DUP). Returns undefined
+// when the item isn't a DUP at all, null when it is one but is invalid (error already pushed).
+function parseDupItem(
+  item: string,
+  offset: number,
+  lineNo: number,
+  errors: AssembleError[],
+  directive: 'DB' | 'DW',
+  parseInner: (text: string, lineNo: number, baseOffset: number, errors: AssembleError[]) => number[] | null,
+): number[] | null | undefined {
+  const dupMatch = item.match(/^(\S+)\s+DUP\s*\((.*)\)$/i)
+  if (!dupMatch) return undefined
+  const count = parseImmediate(dupMatch[1])
+  if (count === null || count < 1) {
+    errors.push({ line: lineNo, message: `Invalid DUP count: "${dupMatch[1]}" (expected a positive number)`, column: offset + 1, length: dupMatch[1].length })
+    return null
+  }
+  const inner = parseInner(dupMatch[2], lineNo, offset + item.indexOf('(') + 1, errors)
+  if (inner === null) return null
+  if (count * inner.length > MAX_DUP_BYTES) {
+    errors.push({ line: lineNo, message: `${directive} ... DUP reserves too many bytes (${count * inner.length}; at most ${MAX_DUP_BYTES})`, column: offset + 1, length: item.length })
+    return null
+  }
+  const bytes: number[] = []
+  for (let n = 0; n < count; n++) bytes.push(...inner)
+  return bytes
+}
+
 function parseDbItems(text: string, lineNo: number, baseOffset: number, errors: AssembleError[]): number[] | null {
   const items = splitTopLevelWithOffsets(text, baseOffset)
   if (items.length === 0) {
@@ -272,6 +317,12 @@ function parseDbItems(text: string, lineNo: number, baseOffset: number, errors: 
     }
     if (item === '?') {
       bytes.push(0)
+      continue
+    }
+    const dup = parseDupItem(item, offset, lineNo, errors, 'DB', parseDbItems)
+    if (dup === null) return null
+    if (dup) {
+      bytes.push(...dup)
       continue
     }
     const imm = parseImmediate(item)
@@ -294,6 +345,12 @@ function parseDwItems(text: string, lineNo: number, baseOffset: number, errors: 
   for (const { text: item, offset } of items) {
     if (item === '?') {
       bytes.push(0, 0)
+      continue
+    }
+    const dup = parseDupItem(item, offset, lineNo, errors, 'DW', parseDwItems)
+    if (dup === null) return null
+    if (dup) {
+      bytes.push(...dup)
       continue
     }
     const imm = parseImmediate(item)
@@ -408,7 +465,11 @@ const OPERAND_KIND_LABEL: Record<Operand['kind'], string> = {
 
 function describeOperand(op: Operand): string {
   if (op.kind === 'reg') return op.name
-  if (op.kind === 'label') return op.name
+  if (op.kind === 'label') {
+    const prefix = op.offset ? 'OFFSET ' : ''
+    const disp = op.disp ? (op.disp > 0 ? ` + ${op.disp}` : ` - ${-op.disp}`) : ''
+    return prefix + op.name + disp
+  }
   if (op.kind === 'imm') return String(op.value)
   const parts: string[] = []
   if (op.label) parts.push(op.label)
@@ -470,7 +531,10 @@ function validateOperands(
       })
       return false
     }
-    if (!spec[i].includes(op.kind)) {
+    // OFFSET name is a constant, so it goes wherever a number may (ADD SI, OFFSET x); it is
+    // resolved to one once every data label's address is known.
+    const offsetAsImm = op.kind === 'label' && op.offset === true && spec[i].includes('imm')
+    if (!spec[i].includes(op.kind) && !offsetAsImm) {
       const expected = spec[i].map((k) => OPERAND_KIND_LABEL[k]).join(' or ')
       errors.push({
         line: lineNo,
@@ -552,6 +616,187 @@ function validateOperands(
   return true
 }
 
+// One line the assembler proper sees after macros are expanded. Lines that came out of a macro
+// keep the line number of the call, so errors, stepping and highlighting all land on the line
+// the student wrote, and `macro` names the macro for error messages.
+interface SourceLine {
+  text: string
+  line: number
+  macro?: string
+}
+
+interface MacroDef {
+  name: string
+  params: string[]
+  locals: string[]
+  body: string[]
+  line: number
+}
+
+// Guards against a macro that (directly or not) calls itself forever.
+const MAX_MACRO_DEPTH = 16
+
+function stripComment(text: string): string {
+  const idx = text.indexOf(';')
+  return idx >= 0 ? text.slice(0, idx) : text
+}
+
+function splitNames(text: string): string[] {
+  return text.split(/[\s,]+/).filter((s) => s.length > 0)
+}
+
+// Macro arguments are comma-separated; commas inside quotes or MASM's <...> brackets don't split,
+// and the brackets themselves are dropped (<1, 2> passes "1, 2" as one argument).
+function splitMacroArgs(text: string): string[] {
+  if (text.trim().length === 0) return []
+  const args: string[] = []
+  let cur = ''
+  let quote: string | null = null
+  let depth = 0
+  for (const ch of text) {
+    if (quote) {
+      cur += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') quote = ch
+    if (ch === '<') depth++
+    if (ch === '>' && depth > 0) depth--
+    if (ch === ',' && depth === 0) {
+      args.push(cur.trim())
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  args.push(cur.trim())
+  return args.map((a) => (/^<.*>$/.test(a) ? a.slice(1, -1) : a))
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * MASM-style macros: "NAME MACRO p1, p2" ... "ENDM" (TASM's "MACRO NAME p1, p2" too) is stored
+ * and removed from the program; a line that is just the macro's name (and its arguments) is
+ * replaced by the body with parameters substituted as whole words. LOCAL labels get a fresh name
+ * on every expansion so a macro with a loop inside can be used more than once.
+ */
+function expandMacros(lines: string[], errors: AssembleError[]): SourceLine[] {
+  const macros = new Map<string, MacroDef>()
+  const rest: SourceLine[] = []
+  let current: MacroDef | null = null
+
+  const headerOf = (code: string): { name: string; params: string } | null => {
+    const masm = code.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+MACRO\b\s*(.*)$/i)
+    if (masm && masm[1].toUpperCase() !== 'MACRO') return { name: masm[1], params: masm[2] }
+    const tasm = code.match(/^MACRO\s+([A-Za-z_][A-Za-z0-9_]*)\b\s*(.*)$/i)
+    return tasm ? { name: tasm[1], params: tasm[2] } : null
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1
+    const raw = lines[i]
+    const code = stripComment(raw).trim()
+    const col = raw.length - raw.trimStart().length + 1
+    const header = headerOf(code)
+    if (current) {
+      if (/^ENDM$/i.test(code)) {
+        macros.set(current.name.toUpperCase(), current)
+        current = null
+      } else if (header) {
+        errors.push({ line: lineNo, message: `A macro cannot be defined inside another macro ("${current.name}" has no ENDM yet)`, column: col, length: code.length })
+      } else if (/^LOCAL\b/i.test(code)) {
+        current.locals.push(...splitNames(code.slice(5)))
+      } else {
+        current.body.push(raw)
+      }
+      continue
+    }
+    if (header) {
+      const params = splitNames(header.params)
+      const bad = [header.name, ...params].find((n) => !IDENTIFIER_RE.test(n))
+      const upper = header.name.toUpperCase()
+      if (bad) {
+        errors.push({ line: lineNo, message: `Invalid macro parameter name: "${bad}"`, column: col, length: code.length })
+      } else if ((MNEMONICS as string[]).includes(upper) || upper in MNEMONIC_ALIASES || isRegister(upper)) {
+        errors.push({ line: lineNo, message: `"${header.name}" is an instruction or register name and cannot be a macro name`, column: col, length: header.name.length })
+      } else if (macros.has(upper)) {
+        errors.push({ line: lineNo, message: `Macro already defined: ${header.name}`, column: col, length: header.name.length })
+      }
+      // Still collected after an error, so its body isn't assembled as ordinary code.
+      current = { name: header.name, params, locals: [], body: [], line: lineNo }
+      continue
+    }
+    if (/^ENDM$/i.test(code)) {
+      errors.push({ line: lineNo, message: 'ENDM without a matching MACRO', column: col, length: code.length })
+      continue
+    }
+    rest.push({ text: raw, line: lineNo })
+  }
+  if (current) {
+    errors.push({ line: current.line, message: `Macro "${current.name}" is never closed (missing ENDM)` })
+  }
+  if (macros.size === 0) return rest
+
+  // Fresh LOCAL names must not clash with any identifier the student wrote.
+  const usedNames = new Set((lines.join('\n').match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []).map((w) => w.toUpperCase()))
+  let uniqueCounter = 0
+  const uniqueName = (base: string): string => {
+    let name: string
+    do name = `${base}_${++uniqueCounter}`
+    while (usedNames.has(name.toUpperCase()))
+    usedNames.add(name.toUpperCase())
+    return name
+  }
+
+  const out: SourceLine[] = []
+  const expand = (entry: SourceLine, depth: number): void => {
+    const code = stripComment(entry.text).trim()
+    const call = code.match(/^(?:([A-Za-z_][A-Za-z0-9_]*):\s*)?([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$/)
+    const def = call ? macros.get(call[2].toUpperCase()) : undefined
+    if (!call || !def) {
+      out.push(entry)
+      return
+    }
+    const src = lines[entry.line - 1] ?? ''
+    const col = src.length - src.trimStart().length + 1
+    const len = stripComment(src).trim().length
+    if (depth >= MAX_MACRO_DEPTH) {
+      errors.push({ line: entry.line, message: `Macro "${def.name}" is expanded too deeply (does it call itself?)`, column: col, length: len })
+      return
+    }
+    const args = splitMacroArgs(call[3] ?? '')
+    if (args.length !== def.params.length) {
+      errors.push({
+        line: entry.line,
+        message: `Macro "${def.name}" expects ${def.params.length} argument(s), found ${args.length}`,
+        column: col,
+        length: len,
+      })
+      return
+    }
+    const macroName = entry.macro ?? def.name
+    if (call[1]) out.push({ text: `${call[1]}:`, line: entry.line, macro: entry.macro })
+
+    // One pass over each body line, so an argument that happens to contain another parameter's
+    // name isn't substituted again. "&" glues a substituted name to surrounding text (MASM).
+    const replacements = new Map<string, string>()
+    for (const l of def.locals) replacements.set(l.toUpperCase(), uniqueName(l))
+    def.params.forEach((p, k) => replacements.set(p.toUpperCase(), args[k]))
+    const names = [...replacements.keys()].map(escapeRegExp).join('|')
+    const pattern = names ? new RegExp(`&?\\b(${names})\\b&?`, 'gi') : null
+    for (const bodyLine of def.body) {
+      const stripped = stripComment(bodyLine)
+      const text = pattern ? stripped.replace(pattern, (_m, name: string) => replacements.get(name.toUpperCase()) ?? name) : stripped
+      expand({ text, line: entry.line, macro: macroName }, depth + 1)
+    }
+  }
+  for (const entry of rest) expand(entry, 0)
+  return out
+}
+
 /**
  * Where program data starts. 0000h-03FFh is the 8086's Interrupt Vector
  * Table (256 entries x 4 bytes), so data goes above it and a program can
@@ -566,10 +811,30 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
   const declaredLabels = new Set<string>()
   let dataCursor = DATA_START
   const lines = source.split(/\r?\n/)
+  const sourceLines = expandMacros(lines, errors)
 
-  for (let i = 0; i < lines.length; i++) {
-    const lineNo = i + 1
-    const originalLine = lines[i]
+  // Errors from a macro's body are reported on the line that called it, naming the macro, and
+  // highlight the whole call (their own columns refer to the expanded text, not that line).
+  const callSpan = (lineNo: number): { column: number; length: number } => {
+    const src = lines[lineNo - 1] ?? ''
+    return { column: src.length - src.trimStart().length + 1, length: stripComment(src).trim().length }
+  }
+  const inMacro = (e: AssembleError, macro: string): AssembleError =>
+    ({ line: e.line, message: `In macro "${macro}": ${e.message}`, ...callSpan(e.line) })
+  const macroOf = new Map<Instruction, string>()
+  let pending: { macro?: string; errorsFrom: number; instructionsFrom: number } = { errorsFrom: 0, instructionsFrom: 0 }
+  const tagMacroOutput = () => {
+    const { macro } = pending
+    if (!macro) return
+    for (let k = pending.errorsFrom; k < errors.length; k++) errors[k] = inMacro(errors[k], macro)
+    for (let k = pending.instructionsFrom; k < instructions.length; k++) macroOf.set(instructions[k], macro)
+  }
+
+  for (const entry of sourceLines) {
+    tagMacroOutput()
+    pending = { macro: entry.macro, errorsFrom: errors.length, instructionsFrom: instructions.length }
+    const lineNo = entry.line
+    const originalLine = entry.text
 
     let work = originalLine
     const commentIdx = work.indexOf(';')
@@ -695,6 +960,12 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
 
     instructions.push({ mnemonic, ops, label, rep, line: lineNo, raw: originalLine.trim() })
   }
+  tagMacroOutput()
+
+  const report = (instr: Instruction, e: AssembleError) => {
+    const macro = macroOf.get(instr)
+    errors.push(macro ? inMacro(e, macro) : e)
+  }
 
   const codeLabelNames = new Set(instructions.filter((instr) => instr.label).map((instr) => instr.label!))
   const dataLabelNames = new Set(data.map((d) => d.name))
@@ -717,17 +988,35 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
     for (const op of instr.ops) {
       if (op.kind === 'label') {
         if (JUMP_MNEMONICS.has(instr.mnemonic)) {
-          if (!codeLabelNames.has(op.name)) {
-            errors.push({ line: instr.line, message: `Undefined label: ${op.name}`, column: findColumn(instr.line, op.name), length: op.name.length })
+          if (op.disp !== undefined) {
+            report(instr, { line: instr.line, message: `A jump or call target cannot be OFFSET ${op.name} ± a number -- use a label`, column: findColumn(instr.line, op.name), length: op.name.length })
+          } else if (!codeLabelNames.has(op.name)) {
+            report(instr, { line: instr.line, message: `Undefined label: ${op.name}`, column: findColumn(instr.line, op.name), length: op.name.length })
           }
         } else if (!dataLabelNames.has(op.name)) {
-          errors.push({ line: instr.line, message: `Undefined data label: ${op.name}`, column: findColumn(instr.line, op.name), length: op.name.length })
+          report(instr, { line: instr.line, message: `Undefined data label: ${op.name}`, column: findColumn(instr.line, op.name), length: op.name.length })
         }
       }
       if (op.kind === 'mem' && op.label && !dataLabelNames.has(op.label)) {
-        errors.push({ line: instr.line, message: `Undefined data label: ${op.label}`, column: findColumn(instr.line, op.label), length: op.label.length })
+        report(instr, { line: instr.line, message: `Undefined data label: ${op.label}`, column: findColumn(instr.line, op.label), length: op.label.length })
       }
     }
+  }
+
+  // Now that every data address is known, OFFSET name ± k -- and OFFSET name where only a number
+  // fits (ADD SI, OFFSET x) -- becomes a plain number. A bare OFFSET name in MOV/LEA stays a label
+  // operand as it always was, so existing programs run (and cost cycles) exactly as before.
+  const dataAddresses = new Map(data.map((d) => [d.name, d.address]))
+  for (const instr of instructions) {
+    if (JUMP_MNEMONICS.has(instr.mnemonic)) continue
+    const spec = OPERAND_SPECS[instr.mnemonic] ?? []
+    instr.ops = instr.ops.map((op, k): Operand => {
+      if (op.kind !== 'label' || !op.offset) return op
+      const address = dataAddresses.get(op.name)
+      if (address === undefined) return op
+      if (op.disp === undefined && spec[k]?.includes('label')) return op
+      return { kind: 'imm', value: (address + (op.disp ?? 0)) & 0xffff }
+    })
   }
 
   // Reference-manual operand rules that need every data label's declared width known up front
@@ -742,7 +1031,7 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
     const mnemonicCol = findWordColumn(instr.line, instr.mnemonic)
 
     if ((instr.mnemonic === 'PUSH' || instr.mnemonic === 'POP') && op1?.kind === 'reg' && REG8_SET.has(op1.name)) {
-      errors.push({
+      report(instr, {
         line: instr.line,
         message: `${instr.mnemonic} only works with 16-bit operands, not ${op1.name}`,
         column: findWordColumn(instr.line, op1.name),
@@ -752,7 +1041,7 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
     }
 
     if (instr.mnemonic === 'LEA' && op1?.kind === 'reg' && REG8_SET.has(op1.name)) {
-      errors.push({
+      report(instr, {
         line: instr.line,
         message: `LEA destination must be a 16-bit register, not ${op1.name}`,
         column: findWordColumn(instr.line, op1.name),
@@ -762,7 +1051,7 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
     }
 
     if (instr.mnemonic === 'INT' && op1?.kind === 'imm' && (op1.value < 0 || op1.value > 255)) {
-      errors.push({
+      report(instr, {
         line: instr.line,
         message: `INT operand must be between 0 and 255, found ${op1.value}`,
         column: findColumn(instr.line, String(op1.value)),
@@ -772,7 +1061,7 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
     }
 
     if (SHIFT_ROTATE_MNEMONICS.has(instr.mnemonic) && op2?.kind === 'reg' && op2.name !== 'CL') {
-      errors.push({
+      report(instr, {
         line: instr.line,
         message: `${instr.mnemonic} count must be the CL register or an immediate number, not ${op2.name}`,
         column: findWordColumn(instr.line, op2.name),
@@ -785,7 +1074,7 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
     // operand's size -- so an unsized memory destination is ambiguous here exactly like it is for
     // the single-sized-operand group above.
     if ((SINGLE_SIZED_OPERAND_MNEMONICS.has(instr.mnemonic) || SHIFT_ROTATE_MNEMONICS.has(instr.mnemonic)) && isAmbiguousMem(op1)) {
-      errors.push({ line: instr.line, message: AMBIGUOUS_MEM_MESSAGE, column: mnemonicCol, length: instr.mnemonic.length })
+      report(instr, { line: instr.line, message: AMBIGUOUS_MEM_MESSAGE, column: mnemonicCol, length: instr.mnemonic.length })
       continue
     }
 
@@ -794,12 +1083,12 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
       const size2 = operandSizeHint(op2, dataWidths)
 
       if ((isAmbiguousMem(op1) && size2 === undefined) || (isAmbiguousMem(op2) && size1 === undefined)) {
-        errors.push({ line: instr.line, message: AMBIGUOUS_MEM_MESSAGE, column: mnemonicCol, length: instr.mnemonic.length })
+        report(instr, { line: instr.line, message: AMBIGUOUS_MEM_MESSAGE, column: mnemonicCol, length: instr.mnemonic.length })
         continue
       }
 
       if (size1 && size2 && size1 !== size2) {
-        errors.push({
+        report(instr, {
           line: instr.line,
           message: `${instr.mnemonic}: operand sizes do not match -- ${describeOperand(op1)} is ${size1 === 'byte' ? '8-bit' : '16-bit'}, ${describeOperand(op2)} is ${size2 === 'byte' ? '8-bit' : '16-bit'}`,
           column: mnemonicCol,
@@ -811,7 +1100,7 @@ export function assemble(source: string): { instructions: Instruction[]; data: D
       if (op2.kind === 'imm' && size1) {
         const [lo, hi] = size1 === 'byte' ? [-128, 255] : [-32768, 65535]
         if (op2.value < lo || op2.value > hi) {
-          errors.push({
+          report(instr, {
             line: instr.line,
             message: `Immediate value ${op2.value} does not fit in ${size1 === 'byte' ? 'a byte' : 'a word'} (${lo}..${hi})`,
             column: findColumn(instr.line, String(op2.value)),

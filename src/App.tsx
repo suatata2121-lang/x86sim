@@ -426,6 +426,8 @@ export default function App() {
     setIsAnimating(true)
     animTimerRef.current = window.setInterval(() => {
       const cpu = cpuRef.current
+      const fromIp = cpu.ip
+      const fromLine = cpu.instructions[fromIp]?.line
       pushHistory()
       try {
         cpu.step()
@@ -436,8 +438,10 @@ export default function App() {
         syncState()
         return
       }
+      // A macro call is one source line but several instructions: stop on entering it (or jumping
+      // back to it), not between its own instructions.
       const line = cpu.instructions[cpu.ip]?.line
-      if (cpu.halted || cpu.waitingForInput || (breakpoints.size > 0 && line !== undefined && breakpoints.has(line))) {
+      if (cpu.halted || cpu.waitingForInput || (breakpoints.size > 0 && line !== undefined && (line !== fromLine || cpu.ip <= fromIp) && breakpoints.has(line))) {
         stopAnimation()
       }
       syncState()

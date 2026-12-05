@@ -33,7 +33,9 @@ export interface Flags {
 export type Operand =
   | { kind: 'reg'; name: RegName }
   | { kind: 'imm'; value: number }
-  | { kind: 'label'; name: string }
+  // `offset` marks MASM's "OFFSET name [± k]" form; the assembler turns it into an immediate where
+  // a plain label isn't allowed (ADD SI, OFFSET x) or a constant was added, so the CPU never sees disp.
+  | { kind: 'label'; name: string; offset?: boolean; disp?: number }
   | { kind: 'mem'; base?: BaseReg; index?: IndexReg; label?: string; disp: number; size?: 'byte' | 'word' }
 
 export type Mnemonic =
