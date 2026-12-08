@@ -105,6 +105,33 @@ function loadDrafts(key: string): Record<string, string> {
   }
 }
 
+// Non-task tabs (Untitled, examples, snippets) in order, so a reload or a
+// crash does not lose free code (#119). Per user, like the drafts.
+const FREE_TABS_KEY = 'x86sim-free-tabs'
+const FREE_TABS_SAVE_DELAY_MS = 500
+
+function loadFreeTabs(key: string): Tab[] {
+  try {
+    const raw = window.localStorage.getItem(key)
+    const parsed: unknown = raw ? JSON.parse(raw) : []
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((t): t is { title: string; source: string } =>
+        !!t && typeof t.title === 'string' && typeof t.source === 'string')
+      .map((t) => makeTab(t.title, t.source))
+  } catch {
+    return []
+  }
+}
+
+function writeFreeTabs(key: string, tabs: Tab[]) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(tabs.map((t) => ({ title: t.title, source: t.source }))))
+  } catch {
+    // Not saved; the code is still in its open tab.
+  }
+}
+
 const moduleOfTask = (assignmentId: string) => LEARNING_PATH.find((m) => m.assignments.includes(assignmentId))?.id ?? null
 
 let nextTabId = 1
@@ -368,7 +395,56 @@ export default function App() {
 
   // Task code, saved as it is typed, so a task's tab can close (#102).
   const draftsKey = `${DRAFTS_KEY}:${userId ?? 'guest'}`
+  const freeTabsKey = `${FREE_TABS_KEY}:${userId ?? 'guest'}`
+  // Whose code the open tabs hold. Until the signed-in user is known, and
+  // right after the user changes, the tabs are not theirs: nothing is saved
+  // then, or one user's code would land under another's key.
+  const [tabsOwner, setTabsOwner] = useState<string | null>(null)
+  const tabsOwnerKnown = !backendEnabled || auth.ready
+  const owner = userId ?? 'guest'
+
   useEffect(() => {
+    if (!tabsOwnerKnown || tabsOwner === owner) return
+    const restored = loadFreeTabs(freeTabsKey)
+    // On the first load a task opened meanwhile stays; on a change of user
+    // every tab goes, since all of it is the previous user's code.
+    const keptTasks = tabsOwner === null ? tabs.filter((t) => t.assignmentId) : []
+    const next = [...restored, ...keptTasks]
+    if (!next.length) next.push(makeTab('Untitled', BLANK_SOURCE))
+    setTabs(next)
+    setTabsOwner(owner)
+    if (!next.some((t) => t.id === activeTabId)) {
+      stopAnimation()
+      setActiveTabId(next[0].id)
+      setActiveAssignmentId(next[0].assignmentId ?? null)
+      resetExecutionState()
+    }
+    // Runs only when the owner changes; tabs are read once, at that moment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabsOwnerKnown, owner, tabsOwner, freeTabsKey])
+
+  // Written ~500 ms after typing stops; a pending write is flushed when the
+  // page is hidden or unloaded, so a quick reload keeps the last keystrokes.
+  const pendingFreeTabs = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    if (tabsOwner !== owner) return
+    const write = () => {
+      pendingFreeTabs.current = null
+      writeFreeTabs(freeTabsKey, tabs.filter((t) => !t.assignmentId))
+    }
+    pendingFreeTabs.current = write
+    const timer = window.setTimeout(write, FREE_TABS_SAVE_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [tabs, tabsOwner, owner, freeTabsKey])
+
+  useEffect(() => {
+    const flush = () => pendingFreeTabs.current?.()
+    window.addEventListener('pagehide', flush)
+    return () => window.removeEventListener('pagehide', flush)
+  }, [])
+
+  useEffect(() => {
+    if (tabsOwner !== owner) return
     const taskTabs = tabs.filter((t) => t.assignmentId)
     if (!taskTabs.length) return
     const drafts = loadDrafts(draftsKey)
@@ -378,7 +454,7 @@ export default function App() {
     } catch {
       // Not saved; the code is still in its open tab.
     }
-  }, [tabs, draftsKey])
+  }, [tabs, draftsKey, tabsOwner, owner])
 
   useEffect(() => {
     try {
