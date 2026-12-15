@@ -310,6 +310,9 @@ export function ButtonLedPlayer(props: PartProps) {
   const [pressed, setPressed] = useState(false)
   const [ledOn, setLedOn] = useState(false)
   const [running, setRunning] = useState(false)
+  // The button was used while the board stood still (#122): students expect
+  // the LED to follow at once, as on a real board where loop() never stops.
+  const [idleHint, setIdleHint] = useState<'pressed' | 'released' | null>(null)
   // Read inside the Run timer, which would otherwise see the values of the
   // render that started it.
   const state = useRef({ line, pressed, ledOn })
@@ -318,6 +321,7 @@ export function ButtonLedPlayer(props: PartProps) {
   function step() {
     const { line: at, pressed: btn, ledOn: on } = state.current
     const next = nextLine(at, btn)
+    setIdleHint(null)
     if (next === L_LOOP && at === L_LOOP_END) setLoops((n) => n + 1)
     if (next === L_ON) {
       setLedOn(true)
@@ -340,6 +344,7 @@ export function ButtonLedPlayer(props: PartProps) {
 
   function reset() {
     setRunning(false)
+    setIdleHint(null)
     setLine(L_SETUP)
     setLoops(0)
     setLedOn(false)
@@ -350,6 +355,7 @@ export function ButtonLedPlayer(props: PartProps) {
   return (
     <div className="panel ard-panel">
       <h3>Button and LED</h3>
+      <p className="ard-dim">Press Run, then press and release the button and watch the LED.</p>
       <div className="ard-player">
         <pre className="ard-code">
           {BUTTON_SKETCH.map((text, i) => (
@@ -366,15 +372,23 @@ export function ButtonLedPlayer(props: PartProps) {
             <line x1="160" y1="84" x2="160" y2="120" stroke="var(--text-dim)" strokeWidth="2" />
             <text x="160" y="138" className="ard-bench-label" textAnchor="middle">GND</text>
           </svg>
-          <button className={pressed ? 'primary' : ''} aria-pressed={pressed} onClick={() => setPressed((p) => !p)}>
+          <button className={pressed ? 'primary' : ''} aria-pressed={pressed} onClick={() => {
+              const next = !pressed
+              setPressed(next)
+              if (!running) setIdleHint(next ? 'pressed' : 'released')
+            }}>
             {pressed ? 'Release the button' : 'Press the button'}
           </button>
         </div>
       </div>
-      <p className="ard-note">{lineNote(line, pressed, loops)}</p>
+      <p className="ard-note">
+        {idleHint
+          ? `The button is ${idleHint}, but the board isn't running. Press Run or Step: the LED changes when loop() reads pin 2.`
+          : lineNote(line, pressed, loops)}
+      </p>
       <div className="feedback-actions">
         <button className="primary" onClick={step} disabled={running}>Step</button>
-        <button onClick={() => setRunning((r) => !r)}>{running ? 'Pause' : 'Run'}</button>
+        <button onClick={() => { setIdleHint(null); setRunning((r) => !r) }}>{running ? 'Pause' : 'Run'}</button>
         <button onClick={reset}>Reset board</button>
       </div>
       <PartList
