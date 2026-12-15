@@ -1272,7 +1272,10 @@ export default function App() {
                 // but never saved): name what it is missing (#85).
                 if (!(err instanceof Error) || !err.message.includes('Finish every item')) throw err
                 const missing = missingLabels(module, await moduleProgress.quizMissing(module.id))
-                throw new Error(missing.length ? `Finish every item on the checklist first. Still missing: ${missing.join('; ')}.` : err.message)
+                if (missing.length) throw new Error(`Finish every item on the checklist first. Still missing: ${missing.join('; ')}.`)
+                // Nothing missing by now: the last checklist row landed between
+                // the two calls (#121), so one more draw should go through.
+                return await moduleProgress.drawQuiz(module.id)
               }
             }}
             submit={async (answers) => {
