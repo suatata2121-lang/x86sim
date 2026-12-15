@@ -34,6 +34,15 @@ export function useModuleProgress(userId: string | null) {
   // The same set, readable synchronously, so a repeat completion writes nothing.
   const interactivesRef = useRef(interactives)
   interactivesRef.current = interactives
+  // Checklist writes still in flight: drawQuiz waits for them, or a quiz
+  // opened right after the last read/interactive is refused by the server
+  // before that row lands (#121).
+  const pendingWrites = useRef(new Set<Promise<unknown>>())
+  const trackWrite = useCallback((write: PromiseLike<unknown>) => {
+    const p = Promise.resolve(write)
+    pendingWrites.current.add(p)
+    void p.finally(() => pendingWrites.current.delete(p))
+  }, [])
   const [loaded, setLoaded] = useState(false)
 
   useEffect(() => {
@@ -93,11 +102,10 @@ export function useModuleProgress(userId: string | null) {
     if (!supabase || !userId) return
     setReads((prev) => new Map(prev).set(moduleId, new Set(prev.get(moduleId)).add(conceptId)))
     trackActivity('read_topic', null, { module: moduleId, topic: conceptId })
-    void supabase
+    trackWrite(supabase
       .from('concept_reads')
-      .upsert({ user_id: userId, module_id: moduleId, concept_id: conceptId }, { ignoreDuplicates: true })
-      .then(() => undefined)
-  }, [userId])
+      .upsert({ user_id: userId, module_id: moduleId, concept_id: conceptId }, { ignoreDuplicates: true }))
+  }, [userId, trackWrite])
 
   // Called whenever an interactive item finishes; only the first time per
   // module is written.
@@ -108,11 +116,10 @@ export function useModuleProgress(userId: string | null) {
     interactivesRef.current = next
     setInteractives(next)
     trackActivity('interactive_done', null, { module: moduleId, item: itemId })
-    void supabase
+    trackWrite(supabase
       .from('interactive_runs')
-      .upsert({ user_id: userId, module_id: moduleId, item_id: itemId }, { ignoreDuplicates: true })
-      .then(() => undefined)
-  }, [userId])
+      .upsert({ user_id: userId, module_id: moduleId, item_id: itemId }, { ignoreDuplicates: true }))
+  }, [userId, trackWrite])
 
   // Every Check on a Predict question is stored, right or wrong, so the
   // instructor sees which ideas don't stick yet.
@@ -144,6 +151,7 @@ export function useModuleProgress(userId: string | null) {
   // schema.sql) so the answer key never reaches the browser.
   const drawQuiz = useCallback(async (moduleId: string): Promise<DrawnQuestion[]> => {
     if (!supabase) throw new Error('Accounts are not available')
+    await Promise.allSettled([...pendingWrites.current])
     const { data, error } = await supabase.rpc('quiz_draw', { p_module: moduleId })
     if (error) throw new Error(error.message)
     return (data ?? []) as DrawnQuestion[]
